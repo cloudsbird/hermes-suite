@@ -1,6 +1,6 @@
 # =============================================================================
 # Hermes Suite — All-in-One Container Image
-# Combines: hermes-agent + hermes-webui + hermes-dashboard + portcullis
+# Combines: hermes-agent + hermes-webui + hermes-dashboard
 #
 # Solves Podman v3.4.4 UID/GID sharing limitation between multiple containers
 # by running all three services in a single container under one user.
@@ -9,7 +9,6 @@
 #   hermes-gateway   — Agent gateway on port 8642 (CLI, Telegram, cron, tools)
 #   hermes-dashboard — Built-in monitoring dashboard on port 9119
 #   hermes-webui     — Browser chat interface on port 8787
-#   portcullis       — PII-redacting LLM gateway on 127.0.0.1:8080 (internal)
 #
 # Build:  podman build -t hermes-suite:0.23.6-0.52.757 .
 # Run:    podman-compose up -d
@@ -17,29 +16,6 @@
 
 ARG AGENT_VERSION=v0.23.6
 ARG ENABLE_WHATSAPP_BRIDGE=false
-
-# ---------------------------------------------------------------------------
-# Stage 0: Build Portcullis (local PII-redacting LLM gateway)
-# https://github.com/cloudsbird/Portcullis — Rust; built with --features onnx
-# so an ML detector model can optionally be mounted at runtime. ONNX Runtime
-# is statically linked: the binary needs only glibc + libstdc++.
-# PORTCULLIS_VERSION is a commit SHA (the project has no release tags yet).
-# ---------------------------------------------------------------------------
-# Built on Debian trixie, the same release as the hermes-agent base image:
-# ort's prebuilt static ONNX Runtime needs glibc >= 2.38 and GCC >= 13
-# (__isoc23_strtol, _M_replace_cold), which bookworm (2.36 / GCC 12) lacks.
-FROM docker.io/library/rust:1-slim-trixie AS portcullis-builder
-ARG PORTCULLIS_VERSION=2de338386d901cbdb81261ebadb9c1627cd955d6
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates pkg-config libssl-dev cmake clang \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-RUN git init -q . && \
-    git remote add origin https://github.com/cloudsbird/Portcullis.git && \
-    git fetch -q --depth 1 origin "${PORTCULLIS_VERSION}" && \
-    git checkout -q FETCH_HEAD && \
-    cargo build --release --locked --features onnx && \
-    ./target/release/portcullis --help >/dev/null
 
 # ---------------------------------------------------------------------------
 # Stage 1: Use the official hermes-agent image as the base
@@ -167,26 +143,7 @@ RUN chown -R hermes:hermes /opt/hermes-webui/venv
 # ---------------------------------------------------------------------------
 COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY start.sh /opt/hermes-suite/start.sh
-COPY portcullis-wire.py portcullis-run.sh portcullis_hook.py portcullis-hook-check.py portcullis-ctl /opt/hermes-suite/
-COPY skills/portcullis/SKILL.md /opt/hermes-suite/skills/portcullis/SKILL.md
-RUN chmod +x /opt/hermes-suite/start.sh /opt/hermes-suite/portcullis-run.sh /opt/hermes-suite/portcullis-ctl && \
-    ln -sf /opt/hermes-suite/portcullis-ctl /usr/local/bin/portcullis-ctl
-
-# Portcullis binary (see Stage 0). Runs as a supervisord program on
-# 127.0.0.1:8080 only — never exposed — in transparent passthrough mode.
-COPY --from=portcullis-builder /src/target/release/portcullis /usr/local/bin/portcullis
-
-# Transparent routing: install portcullis_hook into both Python environments
-# that make LLM calls (agent/gateway/dashboard and the webui). A .pth file
-# imports it at interpreter start; it patches httpx on first import and only
-# acts while /opt/data/portcullis/transparent exists. Hermes' config is never
-# touched. Verified at build time so a broken hook fails the build.
-RUN for py in /opt/hermes/.venv/bin/python3 /opt/hermes-webui/venv/bin/python3; do \
-        site="$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
-        cp /opt/hermes-suite/portcullis_hook.py "$site/portcullis_hook.py" && \
-        echo "import portcullis_hook" > "$site/portcullis_hook.pth" && \
-        "$py" /opt/hermes-suite/portcullis-hook-check.py || exit 1; \
-    done
+RUN chmod +x /opt/hermes-suite/start.sh
 
 # ---------------------------------------------------------------------------
 # Patch: disable dashboard auto-sso — the upstream middleware auto-redirects
@@ -203,15 +160,13 @@ RUN sed -i 's/auto = _auto_sso_response(request)/auto = None  # disabled: BasicA
 ARG AGENT_VERSION=v0.23.6
 ARG ENABLE_WHATSAPP_BRIDGE=false
 ARG HERMES_WEBUI_VERSION=v0.52.757
-ARG PORTCULLIS_VERSION=2de338386d901cbdb81261ebadb9c1627cd955d6
 
 LABEL org.opencontainers.image.title="Hermes Suite" \
       org.opencontainers.image.description="All-in-one: hermes-agent + hermes-webui + hermes-dashboard" \
       org.opencontainers.image.source="https://github.com/cloudsbird/hermes-suite" \
       org.opencontainers.image.vendor="sunnysktsang" \
       hermes-suite.agent-version="${AGENT_VERSION}" \
-      hermes-suite.webui-version="${HERMES_WEBUI_VERSION}" \
-      hermes-suite.portcullis-version="${PORTCULLIS_VERSION}"
+      hermes-suite.webui-version="${HERMES_WEBUI_VERSION}"
 
 ENV PATH="/opt/hermes/.venv/bin:/opt/hermes-webui/venv/bin:$PATH"
 ENV HERMES_HOME=/opt/data

@@ -50,100 +50,21 @@ setup_webui_auth() {
     fi
 }
 
-# --- Helper: Portcullis PII gateway setup (transparent mode) ---
-# Portcullis runs as a supervisord program on 127.0.0.1:8080. On by default;
-# PORTCULLIS_ENABLED=false turns it off. Hermes' config is never modified: an
-# httpx hook in the Hermes venvs (portcullis_hook.py) routes every LLM call
-# through Portcullis while $HERMES_HOME/portcullis/transparent exists, and
-# Portcullis forwards it to the real provider with Hermes' own key/headers.
-# Settings go to $HERMES_HOME/portcullis/env, read by portcullis-run.sh, so the
-# program survives supervisord restarts. Never blocks container startup.
-# `portcullis-ctl off|on` persists a runtime switch in $HERMES_HOME/portcullis/override.
-# Precedence: PORTCULLIS_ENABLED=false (always off) > override > default (on).
-setup_portcullis() {
-    local state_dir="$HERMES_HOME/portcullis"
-    local enabled="${PORTCULLIS_ENABLED:-true}"
-    case "${enabled,,}" in false|0|no|off) enabled=false ;; *) enabled=true ;; esac
-    PORTCULLIS_STATUS="NOT ACTIVE — setup failed (see log above)"
-    export PORTCULLIS_STATUS
-
-    if ! { mkdir -p "$state_dir" && chmod 700 "$state_dir" && [ -w "$state_dir" ]; } 2>/dev/null; then
-        echo "Warning: $state_dir is not writable — Portcullis disabled, LLM calls NOT redacted"
-        PORTCULLIS_STATUS="NOT ACTIVE — $state_dir not writable"
-        return 0
-    fi
-
-    # Hermes skill that lets the agent teach terms when asked ("keep X private").
-    # Installed once; a copy the user edited is never overwritten.
-    local skill_src=/opt/hermes-suite/skills/portcullis/SKILL.md
-    local skill_dst="$HERMES_HOME/skills/security/portcullis/SKILL.md"
-    if [ -f "$skill_src" ] && [ ! -e "$skill_dst" ]; then
-        mkdir -p "$(dirname "$skill_dst")" && cp "$skill_src" "$skill_dst" 2>/dev/null || true
-    fi
-
-    # Migration: older releases rewrote model.* in config.yaml. Put it back.
-    local mig=0
-    HERMES_HOME="$HERMES_HOME" python3 -I /opt/hermes-suite/portcullis-wire.py || mig=$?
-    if [ "$mig" -ne 0 ]; then
-        echo "Warning: config.yaml still points at Portcullis or could not be restored (see above)"
-    fi
-
-    if [ "$enabled" = "false" ]; then
-        rm -f "$state_dir/transparent"
-        printf 'PORTCULLIS_ENABLED=false\n' > "$state_dir/env"
-        PORTCULLIS_STATUS="disabled (PORTCULLIS_ENABLED=false)"
-        return 0
-    fi
-
-    # Admin token guards /teach, /unteach, /terms, /suggestions.
-    local token="${PORTCULLIS_ADMIN_TOKEN:-}"
-    if [ -z "$token" ]; then
-        if [ ! -s "$state_dir/admin_token" ]; then
-            ( umask 077 && python3 -c "import secrets; print(secrets.token_hex(24))" \
-                > "$state_dir/admin_token" ) || true
-        fi
-        token="$(cat "$state_dir/admin_token" 2>/dev/null || true)"
-    fi
-
-    {
-        echo "PORTCULLIS_ENABLED=true"
-        if [ -n "$token" ]; then printf 'PORTCULLIS_ADMIN_TOKEN=%q\n' "$token"; fi
-        for v in PORTCULLIS_MODEL_DIR PORTCULLIS_THRESHOLD PORTCULLIS_DETECTOR_FAIL_CLOSED PORTCULLIS_STORE_KEY_FILE PORTCULLIS_LOG_FORMAT; do
-            if [ -n "${!v:-}" ]; then printf '%s=%q\n' "$v" "${!v}"; fi
-        done
-        true
-    } > "$state_dir/env.tmp" && chmod 600 "$state_dir/env.tmp" && mv "$state_dir/env.tmp" "$state_dir/env"
-
-    # `portcullis-ctl off` (persisted). The env file above is still written in full,
-    # so `portcullis-ctl on` can start Portcullis later without a restart; only the
-    # routing marker is skipped.
-    local override
-    override=""
-    if [ -r "$state_dir/override" ]; then override="$(tr -d '[:space:]' < "$state_dir/override")"; fi
-    if [ "$override" = "off" ]; then
-        rm -f "$state_dir/transparent"
-        PORTCULLIS_STATUS="disabled (portcullis-ctl off) — LLM calls NOT redacted; re-enable with: portcullis-ctl on"
-        return 0
-    fi
-
-    # Turns the httpx hook on (it checks for this file on every request).
-    : > "$state_dir/transparent"
-
-    # Report what is really loaded, not what should be: the hook must have been
-    # imported by its .pth in both venvs that make LLM calls.
-    local py missing=""
-    for py in /opt/hermes/.venv/bin/python3 /opt/hermes-webui/venv/bin/python3; do
-        if [ -x "$py" ] && ! "$py" /opt/hermes-suite/portcullis-hook-check.py >/dev/null 2>&1; then
-            missing="$missing $py"
-        fi
-    done
-    if [ "$mig" -eq 3 ]; then
-        PORTCULLIS_STATUS="ACTION NEEDED — config.yaml model.base_url points at Portcullis; restore your provider (see warning above)"
-    elif [ -n "$missing" ]; then
-        echo "WARNING: Portcullis hook NOT loaded in:$missing — those LLM calls are NOT redacted"
-        PORTCULLIS_STATUS="NOT ACTIVE — hook not loaded (see warning above)"
-    else
-        PORTCULLIS_STATUS="active — every LLM call is redacted (transparent; config.yaml untouched)"
+# --- Helper: remove the retired Portcullis skill ---
+# Earlier hermes-suite releases bundled the Portcullis PII gateway and
+# copied a `portcullis` skill into the data volume. The gateway and its
+# portcullis-ctl CLI are gone, so drop that skill, or the agent keeps
+# following instructions for a tool that no longer exists. Only the copy
+# hermes-suite installed is touched (name: portcullis, author: hermes-suite).
+# $HERMES_HOME/portcullis/ (taught terms, admin token) is user data and is
+# left alone; it does nothing now and can be deleted by hand.
+remove_retired_portcullis_skill() {
+    local dir="$HERMES_HOME/skills/security/portcullis"
+    local skill="$dir/SKILL.md"
+    [ -f "$skill" ] || return 0
+    if grep -qx 'name: portcullis' "$skill" && grep -qx 'author: hermes-suite' "$skill"; then
+        rm -f "$skill" && echo "Removed the retired Portcullis skill ($skill)"
+        rmdir "$dir" "$HERMES_HOME/skills/security" 2>/dev/null || true
     fi
     return 0
 }
@@ -189,8 +110,8 @@ setup_hermes() {
     # --- WebUI password (separate mechanism, see setup_webui_auth) ---
     setup_webui_auth
 
-    # --- Portcullis PII gateway (needs config.yaml + .env in place) ---
-    setup_portcullis
+    # --- Retired Portcullis skill (see remove_retired_portcullis_skill) ---
+    remove_retired_portcullis_skill
 
     # --- Clean up stale PID/lock files from previous container runs ---
     for f in gateway.pid gateway.lock; do
@@ -212,7 +133,6 @@ print_banner() {
     echo " Gateway:    http://0.0.0.0:8642"
     echo " Dashboard:  http://0.0.0.0:9119"
     echo " WebUI:      http://0.0.0.0:8787"
-    echo " Portcullis: 127.0.0.1:8080 (internal) — ${PORTCULLIS_STATUS:-unknown}"
     echo "=========================================="
     echo " Dashboard login: $HERMES_DASHBOARD_BASIC_AUTH_USERNAME / $HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"
     if [ -n "${HERMES_WEBUI_PASSWORD:-}" ]; then

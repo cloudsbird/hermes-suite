@@ -1,14 +1,12 @@
 # Hermes Suite — All-in-One Container Image
 
-Single Docker/Podman image combining three Hermes services, plus a built-in
-PII-redacting gateway in front of the LLM provider:
+Single Docker/Podman image combining three Hermes services:
 
 | Service | Port | Description |
 |---------|------|-------------|
 | hermes-gateway | 8642 | Agent gateway (CLI, Telegram, cron, tools) |
 | hermes-dashboard | 9119 | Monitoring/analytics dashboard (built-in) |
 | hermes-webui | 8787 | Browser-based chat interface |
-| portcullis | 127.0.0.1:8080 (internal) | [PII gateway](#pii-redaction-portcullis) — redacts prompts before they leave the container |
 
 Pre-built multi-arch images available on [GHCR](https://github.com/cloudsbird/hermes-suite/pkgs/container/hermes-suite).
 
@@ -41,9 +39,6 @@ This image solves that by running all three services in **one container** via su
 |  |                                           |  |
 |  |  [hermes-webui]     port 8787             |  |
 |  |    python server.py                       |  |
-|  |                                           |  |
-|  |  [portcullis]  127.0.0.1:8080 (internal)  |  |
-|  |    redacts every model call  ------------------> LLM provider
 |  |                                           |  |
 |  +-------------------------------------------+  |
 |                                                 |
@@ -238,129 +233,7 @@ examples if they don't already exist.
   skills/         — Custom skills
   memories/       — Persistent memory
   webui/          — WebUI state (sessions, workspace)
-  portcullis/     — PII gateway state (taught terms, admin token, on/off marker)
 ```
-
-## PII redaction (Portcullis)
-
-The image includes [Portcullis](https://github.com/cloudsbird/Portcullis), a
-local PII gateway. It is **on by default** and **transparent**: Hermes keeps
-its own provider configuration (URL, key, headers) and does not know
-Portcullis is there. Before a prompt leaves the container, private values are
-replaced with placeholders like `<<EMAIL_1>>`, and the real values are put back
-into the reply, so the provider sees the task but never the identities.
-
-**What is hidden.** Emails, phone numbers, card numbers, routable IP addresses,
-**secrets** (OpenAI/Anthropic/OpenRouter keys, AWS key IDs, GitHub/GitLab/Slack/
-Google/Stripe tokens, JWTs, private keys, the password in `user:pass@host`,
-`Bearer` tokens, `PASSWORD=…`-style values) and every term you **teach**
-(client names, projects, colleagues). Things an agent needs to read its own
-logs and config are left alone on purpose: timestamps, `127.0.0.1`/`0.0.0.0`,
-netmasks, package pins like `react@18.3.1`, `git@github.com:` remotes, build
-numbers, UUIDs and hashes. Tool output (which Hermes sends as JSON text) is
-scanned in decoded form, so values at the start of a line are caught too.
-
-**How it works.** A small hook (`portcullis_hook.py`) is loaded into the Hermes
-and WebUI Python environments. Just before an LLM request is sent
-(`POST …/chat/completions` or `POST …/v1/messages`, to any provider), it
-re-points the request at Portcullis on `127.0.0.1:8080` and puts the original
-URL in an `x-portcullis-upstream` header. Portcullis (passthrough mode)
-redacts the prompt and forwards it to that URL **with Hermes' own key and
-headers**, then rehydrates the reply. So:
-
-- every provider works with no extra setup, including ones that need custom
-  headers (e.g. opencode-go's `x-opencode-session`);
-- side tasks, fallbacks and delegated subagents are covered too, even when
-  they use a different provider;
-- `config.yaml` is never modified. On first start, an older release's
-  rewrite of `model.*` is put back automatically.
-
-The startup banner shows `Portcullis: … active — every LLM call is redacted`.
-
-### `portcullis-ctl`
-
-Everything is managed with one command inside the container. Run it with
-`docker exec` (or `podman exec`) from the host, or ask Hermes to run it in its
-terminal. It reads the admin token itself.
-
-```bash
-docker exec hermes-suite portcullis-ctl status        # on? healthy? hook loaded?
-docker exec hermes-suite portcullis-ctl off           # stop redacting (survives restarts)
-docker exec hermes-suite portcullis-ctl on            # turn it back on (waits until healthy)
-
-docker exec hermes-suite portcullis-ctl teach "Project Loki" --label PROJECT
-docker exec hermes-suite portcullis-ctl teach Ann --label PERSON --whole-word
-docker exec hermes-suite portcullis-ctl test "mail dana@acme.io about Project Loki"
-#   provider sees: mail <<EMAIL_1>> about <<PROJECT_1>>
-docker exec hermes-suite portcullis-ctl allow 10.0.1.3   # never hide this value
-docker exec hermes-suite portcullis-ctl terms            # taught and allowed terms
-docker exec hermes-suite portcullis-ctl suggestions      # values hidden that you never taught
-docker exec hermes-suite portcullis-ctl stats            # hidden / blocked since start
-```
-
-Teaching applies from the next request, including to history that is re-sent.
-`--whole-word` keeps a short name such as `Ann` from matching inside
-`Announcement`. Hermes also gets a `portcullis` skill, so you can say "keep
-Project Loki private" in chat and it runs `teach` for you (the message in which
-you named the term has already gone to the provider once).
-
-**Turning it off.** `portcullis-ctl off` stops routing at once, stops the
-process, and stays off across restarts until `portcullis-ctl on`. No redeploy
-is needed. To remove it for good, set `PORTCULLIS_ENABLED=false` in
-`versions.env` (for `./up.sh`) or in the compose environment and redeploy; that
-setting wins over `portcullis-ctl on`.
-
-The admin token is generated into `~/.hermes/portcullis/admin_token` on
-first start; set `PORTCULLIS_ADMIN_TOKEN` to choose your own. Taught terms
-live in `~/.hermes/portcullis/store.json`. That file is a map of everything
-you consider private, so treat it as a secret.
-
-### Troubleshooting
-
-When Portcullis stops a request, nothing is sent to the provider. The error
-says why; depending on how the WebUI or messaging platform shows provider
-errors, you see it in the chat or in the container log (`docker logs`):
-
-| Message starts with | Cause | What to do |
-|---|---|---|
-| `Portcullis (the PII filter …) is not running, so this message was NOT sent` | the gateway is down (crash, restart, out of memory) | `portcullis-ctl status`; check the container log; `portcullis-ctl off` to keep chatting without redaction |
-| `Portcullis blocked this request … a term you taught is still present (in …name)` | a taught term is in a tool or message name, which cannot be replaced | rename it, or `portcullis-ctl unteach` / `allow` the term |
-| `… (in …reasoning…)` / `… (in …thinking…)` | a taught term is in signed reasoning from an earlier turn | start a new conversation |
-| `… unfinished placeholder such as <<EMAIL_1` | a half placeholder was pasted into the chat | remove it |
-| `… the ML detector failed and PORTCULLIS_DETECTOR_FAIL_CLOSED is on` | the optional ML detector errored | retry; check the log |
-
-Something hidden that the model needs to see (an internal IP, a hostname)?
-`portcullis-ctl allow <value>`. Want to know what would be sent?
-`portcullis-ctl test "<text>"`.
-
-**Optional ML detector.** By default only Portcullis' deterministic layers run
-(taught terms plus the patterns above), using about 13 MB of RAM. The binary is
-built with ONNX support. To add the GLiNER2 detector, which also finds names
-and organisations you never taught (about 1.2 GB on disk and about 1.6 GB of
-RAM), export the model as described in the
-[Portcullis docs](https://github.com/cloudsbird/Portcullis#the-detector-model),
-put it under `~/.hermes/portcullis/model/`, and set
-`PORTCULLIS_MODEL_DIR=/opt/data/portcullis/model` in the compose environment.
-If the detector fails on a request, Portcullis still sends it with dictionary
-and regex coverage (and rescans that text next turn). Set
-`PORTCULLIS_DETECTOR_FAIL_CLOSED=1` to block such requests with a 503 instead.
-
-**Limitations**
-
-- Protocols Portcullis cannot redact are sent directly, **unredacted**, with
-  a one-time `WARNING: … NOT redacted` in the log: the OpenAI Responses API
-  (used by `openai-codex`), native Gemini, and Bedrock (which does not use
-  httpx). Chat-completions and Anthropic Messages providers are covered.
-- Only Python processes in the Hermes/WebUI venvs are hooked. A tool that calls
-  an LLM from another runtime (Node, curl) goes direct.
-- If Portcullis is down while the hook is active, model calls fail rather than
-  bypass it (fail closed, by design). supervisord restarts it.
-- Text inside images is not redacted; images are forwarded unchanged.
-- Some values are trade-offs: a bare digit run like `4155550132` counts as a
-  phone only with a leading `+` (written `415-555-0132` it is always hidden),
-  and a four-part version like `1.2.3.4` looks like an IP and is hidden.
-- Port 8080 is never published: Portcullis only listens on loopback. Do not add
-  a port mapping for it.
 
 ## Stopping
 
@@ -659,14 +532,8 @@ The Dockerfile performs these steps:
    `/opt/hermes-webui/venv`, along with the agent's Python dependencies so the WebUI
    can import agent modules.
 
-6. **Portcullis** — A Rust builder stage compiles the pinned
-   [Portcullis](https://github.com/cloudsbird/Portcullis) commit
-   (`PORTCULLIS_VERSION`) with `--features onnx`. Only the binary is copied into
-   the image.
-
-7. **Entrypoint** — `start.sh` handles UID/GID remapping (for rootless Podman),
-   directory setup, config bootstrapping and Portcullis wiring before launching
-   supervisord.
+6. **Entrypoint** — `start.sh` handles UID/GID remapping (for rootless Podman),
+   directory setup, and config bootstrapping before launching supervisord.
 
 ## Files
 
@@ -674,14 +541,8 @@ The Dockerfile performs these steps:
 hermes-suite/
   Dockerfile           — Build definition (parameterized AGENT_VERSION + HERMES_WEBUI_VERSION)
   versions.env         — Pinned component versions for current release
-  supervisord.conf     — Process manager config (4 services)
+  supervisord.conf     — Process manager config (3 services)
   start.sh             — Container entrypoint (UID setup + launch)
-  portcullis_hook.py   — httpx hook that routes Hermes' LLM calls through Portcullis
-  portcullis-run.sh    — supervisord launcher for Portcullis (passthrough mode)
-  portcullis-hook-check.py — Proves the hook really loaded (build time + startup banner)
-  portcullis-wire.py   — One-time migration: restores config.yaml rewired by older releases
-  portcullis-ctl       — In-container CLI: status, on/off, teach, test, allow, stats
-  skills/portcullis/   — Hermes skill: teach private terms from chat
   docker-compose.yaml  — Podman/Docker Compose configuration (local use)
   docker-compose.dokploy.yaml — Compose variant for Dokploy/remote VPS deploys
   build.sh             — Build helper script (reads versions.env)

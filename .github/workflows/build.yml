@@ -23,7 +23,6 @@ jobs:
       docker_tag: ${{ steps.versions.outputs.docker_tag }}
       agent_version: ${{ steps.versions.outputs.agent_version }}
       webui_version: ${{ steps.versions.outputs.webui_version }}
-      portcullis_version: ${{ steps.versions.outputs.portcullis_version }}
       image: ${{ steps.versions.outputs.image }}
     steps:
       - name: Checkout
@@ -47,11 +46,6 @@ jobs:
           WEBUI_VER="${BASE_TAG##*-}"
           echo "agent_version=v${AGENT_VER}" >> "$GITHUB_OUTPUT"
           echo "webui_version=v${WEBUI_VER}" >> "$GITHUB_OUTPUT"
-
-          # Portcullis is pinned by commit in versions.env (not part of the tag).
-          PORTCULLIS_VER="$(grep -E '^PORTCULLIS_VERSION=' versions.env | cut -d= -f2)"
-          [ -n "${PORTCULLIS_VER}" ] || { echo "PORTCULLIS_VERSION missing from versions.env"; exit 1; }
-          echo "portcullis_version=${PORTCULLIS_VER}" >> "$GITHUB_OUTPUT"
 
           # Registry paths must be lowercase.
           echo "image=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
@@ -105,14 +99,13 @@ jobs:
           build-args: |
             AGENT_VERSION=${{ needs.prepare.outputs.agent_version }}
             HERMES_WEBUI_VERSION=${{ needs.prepare.outputs.webui_version }}
-            PORTCULLIS_VERSION=${{ needs.prepare.outputs.portcullis_version }}
             INSTALL_BROWSER=${{ matrix.install_browser }}
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           # Layer cache lives in GHCR (buildcache-<variant>-<arch> tags), not the
           # GitHub Actions cache: four ~4 GB variants overflow the Actions
           # cache's 10 GB repo limit, so its big layers kept being evicted.
           # Each job also reads the other variant of the same arch — full and
-          # slim share the base packages and the Portcullis Rust build.
+          # slim share the base image and system package layers.
           # ignore-error: a cache write problem must never fail a release.
           cache-from: |
             type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-${{ matrix.variant }}-${{ matrix.arch }}
