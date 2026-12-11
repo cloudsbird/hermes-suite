@@ -10,11 +10,11 @@
 #   hermes-dashboard — Built-in monitoring dashboard on port 9119
 #   hermes-webui     — Browser chat interface on port 8787
 #
-# Build:  podman build -t hermes-suite:1.0.0-0.52.786 .
+# Build:  podman build -t hermes-suite:1.0.1-0.52.786 .
 # Run:    podman-compose up -d
 # =============================================================================
 
-ARG AGENT_VERSION=v1.0.0
+ARG AGENT_VERSION=v1.0.1
 ARG ENABLE_WHATSAPP_BRIDGE=false
 
 # ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ RUN echo "hermes ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
 # ---------------------------------------------------------------------------
 # Stage 3: Browser (Chromium) for the agent's browser toolset
-# Since v1.0.0 the base image's pm provisioner stages a pinned, sha256-
+# Since v1.0.1 the base image's pm provisioner stages a pinned, sha256-
 # verified full Chromium (plus the shared libs it links against) into the
 # tool store at /opt/hermes/tools and bakes its path into
 # /etc/hermes/chromium-executable-path. The runtime image carries no pnpm or
@@ -90,7 +90,7 @@ RUN set -eu; \
 # ---------------------------------------------------------------------------
 # Stage 4: Install supervisord via uv (not available in Debian Trixie apt)
 # We install it into a dedicated venv at /opt/supervisor.
-# The base image no longer guarantees uv on PATH (v1.0.0 dropped it), so we
+# The base image no longer guarantees uv on PATH (v1.0.1 dropped it), so we
 # take a pinned static binary from Astral's official multi-arch image.
 # ---------------------------------------------------------------------------
 COPY --from=ghcr.io/astral-sh/uv:0.8.22 /uv /uvx /usr/local/bin/
@@ -117,7 +117,7 @@ RUN mkdir -p /var/log/supervisor /var/run/supervisor && \
 # hermes user cannot exec the venv interpreter (EACCES). Hence /opt/uv-python.
 #
 # The agent resolves some conflicts via [tool.uv] override-dependencies (e.g.
-# Pillow==13.0.0 over browser-harness's pillow==12.3.0 pin since v1.0.0).
+# Pillow==13.0.0 over browser-harness's pillow==12.3.0 pin since v1.0.1).
 # `uv pip install` ignores those, so extract them and pass --override.
 #
 # PIN to a specific tag for reproducible builds — never use 'master'.
@@ -157,7 +157,7 @@ RUN sed -i 's/auto = _auto_sso_response(request)/auto = None  # disabled: BasicA
 # Stage 7: Environment, labels, and runtime config
 # ---------------------------------------------------------------------------
 # Re-declare ARGs after FROM so they are available in LABEL
-ARG AGENT_VERSION=v1.0.0
+ARG AGENT_VERSION=v1.0.1
 ARG ENABLE_WHATSAPP_BRIDGE=false
 ARG HERMES_WEBUI_VERSION=v0.52.786
 
